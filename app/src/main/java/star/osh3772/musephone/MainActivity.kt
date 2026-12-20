@@ -59,11 +59,11 @@ class MainActivity : Activity() {
         col.addView(TextView(this).apply { text = getString(R.string.app_name); textSize = 26f; setTypeface(typeface, Typeface.BOLD) })
         col.addView(TextView(this).apply { text = "뮤즈가 이 폰 화면을 보고 누를 수 있게 하는 동반 앱. 세션은 여기서 Start 할 때만 열립니다."; alpha = 0.75f })
 
+        startStop = button("세션 Start") { toggle() }.apply { textSize = 18f }
+        col.addView(startStop)
         col.addView(title("상태"))
         status = TextView(this).apply { textSize = 15f; setLineSpacing(0f, 1.25f) }
         col.addView(status)
-        startStop = button("세션 Start") { toggle() }.apply { textSize = 18f }
-        col.addView(startStop)
         col.addView(button("접근성 설정 열기") { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) })
         col.addView(button("Tailscale 열기 / 설치") { openTailscale() })
 

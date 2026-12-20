@@ -463,13 +463,15 @@ class Commands(private val session: SessionService) {
             val direct = if (target.contains('.') && !target.contains(' ')) pm.getLaunchIntentForPackage(target) else null
             if (direct != null) intent = direct
             else {
-                val apps = pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
-                    .map { it.loadLabel(pm).toString() to it.activityInfo }
-                    .filter { it.second.packageName != ax.packageName }
                 val k = Safety.labelKey(target)
-                var matches = apps.filter { Safety.labelKey(it.first) == k }
-                if (matches.isEmpty()) matches = apps.filter { Safety.labelKey(it.first).contains(k) || it.second.packageName.contains(k) }
-                val distinct = matches.distinctBy { it.second.packageName }
+                fun find(apps: List<Pair<String, android.content.pm.ActivityInfo>>): List<Pair<String, android.content.pm.ActivityInfo>> {
+                    var m = apps.filter { Safety.labelKey(it.first) == k }
+                    if (m.isEmpty()) m = apps.filter { Safety.labelKey(it.first).contains(k) || it.second.packageName.contains(k) }
+                    return m.distinctBy { it.second.packageName }
+                }
+                // Loading every label takes seconds; reuse it, and reload once on a miss (new install).
+                var distinct = find(launcherApps(ax, fresh = false))
+                if (distinct.isEmpty()) distinct = find(launcherApps(ax, fresh = true))
                 when {
                     distinct.isEmpty() -> throw CmdError("not_found", "'$target' 앱을 찾지 못했습니다")
                     distinct.size > 1 -> throw CmdError("ambiguous", "여러 앱이 일치합니다. 패키지명으로 다시 지정하세요",
@@ -498,6 +500,20 @@ class Commands(private val session: SessionService) {
         }
         return JSONObject().put("package", resolved).put("label", label).put("foreground", fg)
             .put("in_front", resolved != null && fg == resolved)
+    }
+
+    private var appsCache: List<Pair<String, android.content.pm.ActivityInfo>>? = null
+    private var appsAt = 0L
+
+    private fun launcherApps(ax: ControlService, fresh: Boolean): List<Pair<String, android.content.pm.ActivityInfo>> {
+        val now = SystemClock.uptimeMillis()
+        appsCache?.let { if (!fresh && now - appsAt < 30 * 60_000) return it }
+        val pm = ax.packageManager
+        val list = pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
+            .map { it.loadLabel(pm).toString() to it.activityInfo }
+            .filter { it.second.packageName != ax.packageName }
+        appsCache = list; appsAt = now
+        return list
     }
 
     // ---------- voice ----------
