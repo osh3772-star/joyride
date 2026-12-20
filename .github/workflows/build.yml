@@ -1,0 +1,67 @@
+name: build
+
+on:
+  push:
+    branches: [muse-phone]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cli:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - run: node --test muse/test/cli.test.mjs
+
+  apk:
+    needs: cli
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 21 }
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Accept SDK licenses
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+      - name: Signing key
+        env:
+          STORE_B64: ${{ secrets.MUSEPHONE_STORE_B64 }}
+        run: |
+          if [ -n "$STORE_B64" ]; then
+            echo "$STORE_B64" | base64 -d > "$RUNNER_TEMP/musephone.p12"
+            echo "MUSEPHONE_STORE=$RUNNER_TEMP/musephone.p12" >> "$GITHUB_ENV"
+          else
+            echo "::warning::MUSEPHONE_STORE_B64 secret missing; signing with a throwaway debug key"
+          fi
+      - name: Unit tests + release APK
+        env:
+          MUSEPHONE_PASSWORD: ${{ secrets.MUSEPHONE_PASSWORD }}
+        run: ./gradlew --no-daemon testReleaseUnitTest assembleRelease
+      - name: Name and hash
+        id: out
+        run: |
+          v="0.1.${GITHUB_RUN_NUMBER}"
+          cp app/build/outputs/apk/release/app-release.apk "musephone-$v.apk"
+          sha256sum "musephone-$v.apk" > "musephone-$v.apk.sha256"
+          cat "musephone-$v.apk.sha256"
+          echo "v=$v" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: musephone-${{ steps.out.outputs.v }}
+          path: musephone-*.apk*
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v="${{ steps.out.outputs.v }}"
+          gh release create "musephone-v$v" musephone-$v.apk musephone-$v.apk.sha256 \
+            --target "$GITHUB_SHA" --title "뮤즈 폰 조종 $v" \
+            --notes "commit $GITHUB_SHA"$'\n'"sha256 $(cut -d' ' -f1 musephone-$v.apk.sha256)" --latest

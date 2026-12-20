@@ -19,3 +19,14 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+---------------------------------------------------------------------------
+This fork ("뮤즈 폰 조종", branch muse-phone) replaces the ChatGPT/WebRTC/QuickJS
+runtime with a tailnet-only WebSocket executor and a Muse CLI. Accessibility,
+gesture, editor and password-field rules are derived from Joyride (above).
+The command vocabulary, safety gates and loop design follow Open Skydive:
+
+MIT License
+Copyright (c) 2026 Freefall contributors (original work, https://github.com/walidboulanouar/freefall)
+Copyright (c) 2026 Open Skydive contributors
+(same permission notice as above)

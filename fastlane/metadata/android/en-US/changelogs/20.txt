@@ -1,1 +1,0 @@
-Reduces the download size by removing unused code and resources with R8.
