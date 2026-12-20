@@ -227,7 +227,8 @@ class Commands(private val session: SessionService) {
         var seen = 0
         while (q.isNotEmpty() && seen < 12) {
             val n = q.removeFirst(); seen++
-            if (!(n.isPassword)) n.text?.let { parts += it.toString() }
+            // Hint text ("메시지 보내기") describes the field, not an action.
+            if (!n.isPassword && !n.isShowingHintText) n.text?.let { parts += it.toString() }
             n.contentDescription?.let { parts += it.toString() }
             for (i in 0 until n.childCount) n.getChild(i)?.let(q::addLast)
         }
@@ -293,7 +294,8 @@ class Commands(private val session: SessionService) {
         val root = activeRoot(ax) ?: throw CmdError("no_window", "활성 창을 찾지 못했습니다")
         if (a.has("text")) return tapText(ax, root, a.getString("text"), confirmed, s)
         val (px, py) = point(a, "x", "y", s)
-        clickableAt(root, px.toInt(), py.toInt())?.let { requireConfirmation(labelOf(it), confirmed) }
+        // Focusing a text field is never the irreversible step; its submit key is gated instead.
+        clickableAt(root, px.toInt(), py.toInt())?.takeIf { !it.isEditable }?.let { requireConfirmation(labelOf(it), confirmed) }
         if (!gesture(Path().apply { moveTo(px, py) }, 50)) throw CmdError("gesture_failed", "탭이 취소되었습니다")
         return JSONObject().put("x", a.getInt("x")).put("y", a.getInt("y")).put("method", "gesture")
     }
