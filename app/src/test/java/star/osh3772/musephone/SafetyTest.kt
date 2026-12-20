@@ -46,6 +46,10 @@ class SafetyTest {
         assertNull(Safety.riskyWord("kakaopay 혜택")) // "pay" inside a word is not a button verb
         assertNull(Safety.riskyWord("Border"))
         assertNull(Safety.riskyWord("설정"))
+        assertNull(Safety.riskyWord("배터리 절전 모드  •  충전"))
+        assertNull(Safety.riskyWord("고속 충전"))
+        assertEquals("충전하기", Safety.riskyWord("충전 하기"))
+        assertEquals("머니충전", Safety.riskyWord("카카오페이 머니 충전"))
         assertNull(Safety.riskyWord(null))
     }
 

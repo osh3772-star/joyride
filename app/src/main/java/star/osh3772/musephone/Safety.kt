@@ -64,8 +64,10 @@ object Safety {
 
     private val koreanRisky = listOf(
         "보내기", "전송", "송금", "이체", "결제", "구매", "주문하기", "주문", "삭제", "지우기", "로그인",
-        "탈퇴", "해지", "초기화", "게시", "업로드", "제출", "구독", "환불", "충전", "출금", "답장",
+        "탈퇴", "해지", "초기화", "게시", "업로드", "제출", "구독", "환불", "출금", "답장",
     )
+    /** Topping up money, not charging a battery ("절전 모드 • 충전", "고속 충전"). */
+    private val topUp = Regex("충전하기|충전금액|(금액|잔액|포인트|머니|캐시|코인|페이|선불)충전")
     private val englishRisky = Regex(
         "\\b(send|delete|remove|pay|purchase|buy|order|sign in|log in|login|transfer|post|publish|submit|unsubscribe|reset|checkout|reply)\\b",
         RegexOption.IGNORE_CASE,
@@ -76,6 +78,7 @@ object Safety {
         if (label.isNullOrBlank()) return null
         val compact = label.replace(Regex("\\s+"), "")
         koreanRisky.firstOrNull { compact.contains(it) }?.let { return it }
+        topUp.find(compact)?.let { return it.value }
         return englishRisky.find(label)?.value?.lowercase()
     }
 
