@@ -137,7 +137,7 @@ class Commands(private val session: SessionService) {
         guard(ax, passwordSensitive = true)
         val wait = 350 - (SystemClock.uptimeMillis() - lastShotAt)
         if (wait > 0) Thread.sleep(wait)
-        var bmp = capture(ax) ?: run { Thread.sleep(400); capture(ax) } ?: throw CmdError("screenshot_failed", "스크린샷 실패")
+        var bmp = ax.cursor.hidden { capture(ax) ?: run { Thread.sleep(400); capture(ax) } } ?: throw CmdError("screenshot_failed", "스크린샷 실패")
         lastShotAt = SystemClock.uptimeMillis()
         // Re-check after capture: a password field may have taken focus meanwhile.
         if (passwordFocused(ax)) { bmp.recycle(); throw CmdError("password_field_focused", "비밀번호 입력란이 포커스되어 있어 거부합니다") }
@@ -296,6 +296,7 @@ class Commands(private val session: SessionService) {
         val (px, py) = point(a, "x", "y", s)
         // Focusing a text field is never the irreversible step; its submit key is gated instead.
         clickableAt(root, px.toInt(), py.toInt())?.takeIf { !it.isEditable }?.let { requireConfirmation(labelOf(it), confirmed) }
+        ax.cursor.moveTo(px, py); ax.cursor.ripple(px, py)
         if (!gesture(Path().apply { moveTo(px, py) }, 50)) throw CmdError("gesture_failed", "탭이 취소되었습니다")
         return JSONObject().put("x", a.getInt("x")).put("y", a.getInt("y")).put("method", "gesture")
     }
@@ -328,6 +329,7 @@ class Commands(private val session: SessionService) {
         val r = Rect(); (target ?: found).getBoundsInScreen(r)
         val bounds = JSONArray().put(Coords.toNorm(r.left, s.width())).put(Coords.toNorm(r.top, s.height()))
             .put(Coords.toNorm(r.right, s.width())).put(Coords.toNorm(r.bottom, s.height()))
+        ax.cursor.moveTo(r.exactCenterX(), r.exactCenterY()); ax.cursor.ripple(r.exactCenterX(), r.exactCenterY())
         if (target != null && target.isClickable) {
             ax.markOwnAction(0)
             if (target.performAction(AccessibilityNodeInfo.ACTION_CLICK))
@@ -342,6 +344,7 @@ class Commands(private val session: SessionService) {
         val ax = ax(); guard(ax)
         val (px, py) = point(a, "x", "y", screen(ax))
         val ms = a.optLong("ms", 700).coerceIn(400, 5000)
+        ax.cursor.moveTo(px, py); ax.cursor.ripple(px, py, long = true)
         if (!gesture(Path().apply { moveTo(px, py) }, ms)) throw CmdError("gesture_failed", "길게 누르기가 취소되었습니다")
         return JSONObject().put("ms", ms)
     }
@@ -352,6 +355,7 @@ class Commands(private val session: SessionService) {
         val (x1, y1) = point(a, "x1", "y1", s)
         val (x2, y2) = point(a, "x2", "y2", s)
         val ms = a.optLong("ms", 300).coerceIn(50, 5000)
+        ax.cursor.moveTo(x1, y1, 150); ax.cursor.trail(x1, y1, x2, y2, ms)
         if (!gesture(Path().apply { moveTo(x1, y1); lineTo(x2, y2) }, ms)) throw CmdError("gesture_failed", "스와이프가 취소되었습니다")
         return JSONObject().put("ms", ms)
     }

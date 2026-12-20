@@ -105,6 +105,7 @@ class SessionService : Service() {
         rebind()
         updateNote()
         main.postDelayed(tick, 10_000)
+        ControlService.instance?.cursor?.show()
         AppState.changed(this)
     }
 
@@ -158,6 +159,7 @@ class SessionService : Service() {
             client = null
             // The USB test switch never outlives a session.
             Prefs.setLoopback(this, false)
+            ControlService.instance?.cursor?.hide()
             getSystemService(NotificationManager::class.java)?.cancel(WARN_ID)
             finish()
             AppState.changed(this)
@@ -233,6 +235,7 @@ class SessionService : Service() {
                     client = conn
                     if (prev != null && prev !== conn) runCatching { prev.close(4002, "replaced") }
                     conn.send(welcome().toString())
+                    ControlService.instance?.cursor?.setState(connected = true, busy = false)
                     updateNote(); AppState.changed(this@SessionService)
                 } else {
                     Log.w(TAG, "rejected connection: bad token")
@@ -250,17 +253,18 @@ class SessionService : Service() {
             }
             try {
                 exec.execute {
+                    ControlService.instance?.cursor?.setState(connected = true, busy = true)
                     try {
                         val r = commands.run(m.optString("cmd"), m.optJSONObject("args") ?: JSONObject())
                         r.put("type", "result").put("id", id)
                         if (conn.isOpen) conn.send(r.toString())
-                    } finally { pending.decrementAndGet() }
+                    } finally { pending.decrementAndGet(); ControlService.instance?.cursor?.setState(connected = client != null, busy = false) }
                 }
             } catch (_: Exception) { pending.decrementAndGet() }
         }
 
         override fun onClose(conn: WebSocket, code: Int, reason: String?, remote: Boolean) {
-            if (client === conn) { client = null; updateNote(); AppState.changed(this@SessionService) }
+            if (client === conn) { client = null; ControlService.instance?.cursor?.setState(connected = false, busy = false); updateNote(); AppState.changed(this@SessionService) }
         }
 
         override fun onError(conn: WebSocket?, ex: Exception) {
