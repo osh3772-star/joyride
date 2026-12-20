@@ -317,7 +317,12 @@ class Commands(private val session: SessionService) {
         var target: AccessibilityNodeInfo? = found
         var depth = 0
         while (target != null && !target.isClickable && depth < 6) { target = target.parent; depth++ }
-        requireConfirmation(listOf(key, target?.let(::labelOf).orEmpty()).joinToString(" "), confirmed)
+        // Judge by what was matched plus the clickable target's own label, not every text inside a
+        // large container (a chat row would otherwise match its input hint "...메시지 보내기").
+        val own = listOfNotNull(found.text, found.contentDescription, target?.text, target?.contentDescription)
+            .joinToString(" ")
+        val inner = target?.takeIf { it.childCount <= 3 }?.let(::labelOf).orEmpty()
+        requireConfirmation(listOf(own, inner).joinToString(" "), confirmed)
         val r = Rect(); (target ?: found).getBoundsInScreen(r)
         val bounds = JSONArray().put(Coords.toNorm(r.left, s.width())).put(Coords.toNorm(r.top, s.height()))
             .put(Coords.toNorm(r.right, s.width())).put(Coords.toNorm(r.bottom, s.height()))
