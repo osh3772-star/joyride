@@ -44,7 +44,7 @@ jobs:
       - name: Unit tests + release APK
         env:
           MUSEPHONE_PASSWORD: ${{ secrets.MUSEPHONE_PASSWORD }}
-        run: ./gradlew --no-daemon testReleaseUnitTest assembleRelease
+        run: ./gradlew --no-daemon testDebugUnitTest assembleRelease
       - name: Name and hash
         id: out
         run: |
