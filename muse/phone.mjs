@@ -8,6 +8,9 @@
 // --direct skips the proxy (local tests, or a machine that is itself on the tailnet).
 
 import net from 'node:net';
+import tls from 'node:tls';
+import http from 'node:http';
+import https from 'node:https';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -40,7 +43,7 @@ export function parseArgs(argv) {
       const eq = a.indexOf('=');
       if (eq > 0) { flags[a.slice(2, eq)] = a.slice(eq + 1); continue; }
       const name = a.slice(2);
-      const BOOL = new Set(['direct', 'submit', 'replace', 'confirmed', 'continue-on-error', 'text', 'all', 'help', 'keep-base64']);
+      const BOOL = new Set(['direct', 'submit', 'replace', 'confirmed', 'continue-on-error', 'text', 'all', 'help', 'keep-base64', 'stdin']);
       if (BOOL.has(name)) flags[name] = true;
       else { flags[name] = argv[i + 1]; i++; }
     } else pos.push(a);
@@ -339,13 +342,25 @@ const coord = (v, name) => {
   return n;
 };
 
-const ALIASES = { ui: 'ui_tree', 'ui-tree': 'ui_tree', 'long-press': 'long_press', 'wait-voice': 'wait_voice', 'tap-text': 'tap' };
+const ALIASES = { ui: 'ui_tree', 'ui-tree': 'ui_tree', 'long-press': 'long_press', 'wait-voice': 'wait_voice', 'tap-text': 'tap', 'fastlane-stop': 'fastlane_stop', 'fastlane-log': 'fastlane_log' };
 
 // Turns CLI words into a protocol {cmd, args}. Exported for tests.
+// --for carries the user's own words so the phone's Jev gate can tell whether a step was asked for.
 export function buildCommand(name, pos, flags) {
+  const c = buildPlain(name, pos, flags);
+  if (flags.for && ['tap', 'type', 'key'].includes(c.cmd)) c.args.request = String(flags.for).slice(0, 400);
+  return c;
+}
+
+function buildPlain(name, pos, flags) {
   const cmd = ALIASES[name] || name;
   switch (cmd) {
-    case 'status': case 'screenshot': return { cmd, args: {} };
+    case 'status': case 'screenshot': case 'fastlane_stop': case 'fastlane_log': return { cmd, args: {} };
+    case 'check': {
+      const condition = pos.join(' ');
+      if (!condition) throw new CliError('invalid_args', 'check "<화면에서 확인할 내용>"');
+      return { cmd, args: { condition } };
+    }
     case 'ui_tree': return { cmd, args: flags.all ? { all: true } : {} };
     case 'tap': {
       const confirmed = !!flags.confirmed;
@@ -355,7 +370,9 @@ export function buildCommand(name, pos, flags) {
         return { cmd, args: { text, confirmed } };
       }
       if (pos.length < 2) throw new CliError('invalid_args', 'tap <x> <y> (0–1000)');
-      return { cmd, args: { x: coord(pos[0], 'x'), y: coord(pos[1], 'y'), confirmed } };
+      const a = { x: coord(pos[0], 'x'), y: coord(pos[1], 'y'), confirmed };
+      if (flags.what) a.what = String(flags.what).slice(0, 160);
+      return { cmd, args: a };
     }
     case 'long_press': {
       if (pos.length < 2) throw new CliError('invalid_args', 'long-press <x> <y> [ms]');
@@ -472,6 +489,71 @@ function shapeResult(c, res, flags) {
   return { ok: true, cmd: c.cmd, data };
 }
 
+// ---------- fast lane token ----------
+// A Gemini Live token: one session, half an hour at most. The API key never leaves this machine.
+const GEMINI_BASE = 'https://generativelanguage.googleapis.com';
+
+export function tokenRequest(minutes, now = Date.now()) {
+  const m = Math.min(Math.max(1, minutes), 30);
+  const expiresAt = now + m * 60_000;
+  return { expiresAt, body: { uses: 1, expireTime: new Date(expiresAt).toISOString(), newSessionExpireTime: new Date(now + 2 * 60_000).toISOString() } };
+}
+
+// Accepts the API's JSON answer or the bare "auth_tokens/..." name.
+export function parseLiveToken(input) {
+  const s = String(input || '').trim();
+  let token = s; let expiresAt = null;
+  if (s.startsWith('{')) {
+    let j; try { j = JSON.parse(s); } catch { throw new CliError('invalid_args', '토큰 JSON을 읽을 수 없습니다'); }
+    token = j.name || ''; expiresAt = j.expireTime ? Date.parse(j.expireTime) : null;
+  }
+  if (!/^auth_tokens\/[\w.\-]{8,}$/.test(token)) throw new CliError('invalid_args', "'auth_tokens/…' 형식의 임시 토큰이 필요합니다");
+  return { token, expiresAt: Number.isFinite(expiresAt) ? expiresAt : null };
+}
+
+// Regular outbound proxy (its own port, not the tailnet one).
+async function viaProxy(host) {
+  const raw = process.env.HTTPS_PROXY || process.env.https_proxy;
+  if (!raw) return null;
+  const u = new URL(raw.includes('://') ? raw : `http://${raw}`);
+  const deadline = Date.now() + CONNECT_TIMEOUT_MS;
+  const sock = await tcpConnect(u.hostname, Number(u.port || 80), deadline);
+  let req = `CONNECT ${host}:443 HTTP/1.1\r\nHost: ${host}:443\r\n`;
+  if (u.username) req += `Proxy-Authorization: Basic ${Buffer.from(`${decodeURIComponent(u.username)}:${decodeURIComponent(u.password)}`).toString('base64')}\r\n`;
+  sock.write(req + '\r\n');
+  const { head } = await readHttpHead(sock, deadline);
+  if (!/^HTTP\/1\.[01] 200/.test(head)) { sock.destroy(); throw new CliError('proxy_error', `프록시 CONNECT 실패: ${head.split('\r\n')[0]}`); }
+  return tls.connect({ socket: sock, servername: host });
+}
+
+export async function mintLiveToken(apiKey, minutes, base = process.env.MUSE_GEMINI_BASE || GEMINI_BASE) {
+  const u = new URL('/v1beta/auth_tokens', base);
+  const local = u.protocol === 'http:';
+  if (local && u.hostname !== '127.0.0.1') throw new CliError('invalid_args', 'http 주소는 127.0.0.1 테스트에서만 씁니다');
+  const { body, expiresAt } = tokenRequest(minutes);
+  const socket = local ? null : await viaProxy(u.hostname);
+  const text = JSON.stringify(body);
+  const answer = await new Promise((resolve, reject) => {
+    const req = (local ? http : https).request(u, {
+      method: 'POST', timeout: 15_000, ...(socket && { createConnection: () => socket }),
+      headers: { 'x-goog-api-key': apiKey, 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(text) },
+    }, (res) => {
+      const chunks = [];
+      res.on('data', (d) => chunks.push(d));
+      res.on('end', () => resolve({ status: res.statusCode, text: Buffer.concat(chunks).toString('utf8') }));
+      res.on('error', reject);
+    });
+    req.on('timeout', () => req.destroy(new CliError('connect_timeout', 'Gemini 응답 시간 초과')));
+    req.on('error', (e) => reject(netError(e)));
+    req.end(text);
+  });
+  if (answer.status !== 200) {
+    let why = ''; try { why = JSON.parse(answer.text).error.status || ''; } catch {}
+    throw new CliError('token_failed', `Gemini 임시 토큰 발급 실패: HTTP ${answer.status} ${why}`.trim());
+  }
+  return { token: parseLiveToken(answer.text).token, expiresAt };
+}
+
 async function readStdin() {
   if (process.stdin.isTTY) return '';
   const chunks = [];
@@ -488,8 +570,12 @@ const HELP = `phone — 뮤즈 폰 조종 CLI (좌표는 0–1000 정규화)
   phone type "<텍스트>" [--submit] [--replace] [--confirmed]
   phone key back|home|recents|notifications|quick-settings|enter|delete
   phone launch <패키지|앱 이름|URI>   | phone wait <ms>
+  phone check "<화면에서 확인할 내용>"        (Jev 예/아니오 판정)
   phone wait-voice [--timeout 초]
+  phone fastlane-token [--minutes 30] [--briefing-file <path>]  (GEMINI_API_KEY로 발급, 또는 --stdin 으로 받은 토큰)
+  phone fastlane-log | fastlane-stop
   phone batch [--continue-on-error]   (stdin: JSON 배열)
+tap/tap-text/type/key: --for "<사용자가 한 말>" 을 붙이면 Jev가 지시한 일인지도 봅니다. tap: --what "<그 자리에 보이는 것>"
 공통: --direct(프록시 미사용) --config <path> --host --port --shots-dir <dir>`;
 
 export async function main(argv) {
@@ -517,7 +603,18 @@ export async function main(argv) {
   const cfg = loadConfig(flags);
 
   let commands;
-  if (name === 'batch') {
+  if (name === 'fastlane-token') {
+    const minutes = num(flags.minutes ?? 30, 'minutes');
+    let t;
+    if (flags.stdin) t = parseLiveToken(await readStdin());
+    else {
+      if (!process.env.GEMINI_API_KEY) throw new CliError('config_missing', 'GEMINI_API_KEY가 없습니다. 볼트를 통해 발급한 토큰이면 --stdin 으로 넘기세요');
+      t = await mintLiveToken(process.env.GEMINI_API_KEY, minutes);
+    }
+    const args = { token: t.token, expires_at: t.expiresAt ?? tokenRequest(minutes).expiresAt };
+    if (flags['briefing-file']) args.briefing = fs.readFileSync(flags['briefing-file'], 'utf8').slice(0, 4000);
+    commands = [{ cmd: 'fastlane_start', args }];
+  } else if (name === 'batch') {
     let list;
     try { list = JSON.parse(await readStdin()); } catch { throw new CliError('invalid_args', 'batch는 stdin에 JSON 배열이 필요합니다'); }
     if (!Array.isArray(list) || !list.length) throw new CliError('invalid_args', 'batch는 비어 있지 않은 JSON 배열이 필요합니다');

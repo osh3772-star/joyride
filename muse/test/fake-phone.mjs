@@ -80,6 +80,9 @@ export function startFakePhone({ token = 'test-token-0123456789abcdef', host = '
         if (!v) { await new Promise((r) => setTimeout(r, Math.min(a.timeout_s * 1000, 1500))); return { ok: false, error: 'timeout' }; }
         return { ok: true, data: { type: 'voice', text: v, ts: new Date().toISOString() } };
       }
+      case 'check': return { ok: true, data: { answer: 'yes', probability: 0.97 } };
+      case 'fastlane_start': return opts.fastWanted ? { ok: true, data: { state: 'connecting' } } : { ok: false, error: 'fastlane_off' };
+      case 'fastlane_log': return { ok: true, data: { state: 'off', lines: [{ who: 'user', text: '카메라 열어줘' }] } };
       case 'hang': return new Promise(() => {});
       default: return { ok: false, error: 'invalid_args', message: `unknown ${m.cmd}` };
     }

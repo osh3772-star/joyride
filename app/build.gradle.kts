@@ -42,4 +42,6 @@ android {
 dependencies {
     implementation("org.java-websocket:Java-WebSocket:1.6.0")
     testImplementation("junit:junit:4.13.2")
+    // android.jar only has stubs of org.json for local tests.
+    testImplementation("org.json:json:20240303")
 }

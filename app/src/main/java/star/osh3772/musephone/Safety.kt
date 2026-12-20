@@ -49,6 +49,19 @@ object Safety {
         "com.android.packageinstaller", "com.google.android.packageinstaller",
     )
 
+    val systemPanels = listOf("notification_stack_scroller", "qs_panel", "quick_settings_panel", "volume_panel_expand_view_contents")
+
+    private val secretKorean = listOf("비밀번호", "인증번호", "인증코드", "보안코드", "카드번호", "주민등록번호", "주민번호")
+    private val secretEnglish = Regex("(?<![a-z])(password|passcode|otp|cvc|cvv|pin|card ?number|verification ?code)(?![a-z])", RegexOption.IGNORE_CASE)
+
+    /** The secret a field asks for, judged by its own name, or null. Catches fields typed as plain text. */
+    fun secretField(name: String?): String? {
+        if (name.isNullOrBlank()) return null
+        val compact = name.replace(Regex("\\s+"), "")
+        secretKorean.firstOrNull { compact.contains(it) }?.let { return it }
+        return secretEnglish.find(name.replace('_', ' '))?.value?.lowercase()
+    }
+
     private val koreanRisky = listOf(
         "보내기", "전송", "송금", "이체", "결제", "구매", "주문하기", "주문", "삭제", "지우기", "로그인",
         "탈퇴", "해지", "초기화", "게시", "업로드", "제출", "구독", "환불", "충전", "출금", "답장",

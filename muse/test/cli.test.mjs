@@ -1,11 +1,12 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { encodeFrame, FrameDecoder, buildCommand, parsePairString, normalizeBatchItem, decorateTree, proxyFor } from '../phone.mjs';
+import { encodeFrame, FrameDecoder, buildCommand, parsePairString, normalizeBatchItem, decorateTree, proxyFor, tokenRequest, parseLiveToken } from '../phone.mjs';
 import { startFakePhone, startFakeProxy } from './fake-phone.mjs';
 
 const CLI = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'phone.mjs');
@@ -15,7 +16,7 @@ let phone, tmp, cfgPath;
 function run(args, { stdin, env = {} } = {}) {
   return new Promise((resolve) => {
     const clean = { ...process.env };
-    for (const k of ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'MUSE_PHONE_TOKEN']) delete clean[k];
+    for (const k of ['GEMINI_API_KEY', 'MUSE_GEMINI_BASE', 'HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'MUSE_PHONE_TOKEN']) delete clean[k];
     const p = spawn(process.execPath, [CLI, ...args], { env: { ...clean, MUSE_PHONE_SHOTS: path.join(tmp, 'shots'), ...env } });
     let out = '';
     p.stdout.on('data', (d) => (out += d));
@@ -182,6 +183,57 @@ test('command timeout does not retransmit', async () => {
   const { json } = await run(['batch', '--config', cfgPath], { stdin: JSON.stringify([{ cmd: 'wait', args: { ms: 10 } }]) });
   assert.equal(json.ok, true);
   assert.equal(phone.state.log.length - before, 1);
+});
+
+test('--for and --what reach the phone for the Jev gate, only where they matter', () => {
+  assert.deepEqual(buildCommand('tap', ['1', '2'], { for: '우산 검색', what: '돋보기' }).args, { x: 1, y: 2, confirmed: false, what: '돋보기', request: '우산 검색' });
+  assert.equal(buildCommand('tap-text', ['전송'], { for: '톡 보내줘' }).args.request, '톡 보내줘');
+  assert.equal('request' in buildCommand('scroll', ['down'], { for: 'x' }).args, false);
+  assert.deepEqual(buildCommand('check', ['전송', '완료'], {}), { cmd: 'check', args: { condition: '전송 완료' } });
+  assert.throws(() => buildCommand('check', [], {}));
+});
+
+test('live token: limits and formats', () => {
+  const t = tokenRequest(500, 0);
+  assert.equal(t.expiresAt, 30 * 60_000);
+  assert.deepEqual(t.body, { uses: 1, expireTime: '1970-01-01T00:30:00.000Z', newSessionExpireTime: '1970-01-01T00:02:00.000Z' });
+  assert.equal(parseLiveToken('auth_tokens/abcdefgh1234\n').token, 'auth_tokens/abcdefgh1234');
+  assert.equal(parseLiveToken('{"name":"auth_tokens/abcdefgh1234","expireTime":"1970-01-01T00:00:01Z"}').expiresAt, 1000);
+  for (const bad of ['', 'AIzaSomethingThatIsAnApiKey', '{"name":"x"}', '{oops']) assert.throws(() => parseLiveToken(bad), bad);
+});
+
+test('fastlane-token mints with the key, sends only the token, prints neither', async () => {
+  const key = 'test-gemini-key'; const live = 'auth_tokens/test-live-token-1234';
+  const seen = [];
+  const api = http.createServer((q, r) => {
+    let b = ''; q.on('data', (d) => (b += d)); q.on('end', () => { seen.push({ url: q.url, key: q.headers['x-goog-api-key'], body: JSON.parse(b) }); r.end(JSON.stringify({ name: live })); });
+  });
+  await new Promise((ok) => api.listen(0, '127.0.0.1', ok));
+  const on = await startFakePhone({ token: TOKEN, opts: { fastWanted: true } });
+  const c = path.join(tmp, 'fast.json');
+  fs.writeFileSync(c, JSON.stringify({ host: '127.0.0.1', port: on.port, token: TOKEN }));
+  try {
+    const env = { GEMINI_API_KEY: key, MUSE_GEMINI_BASE: `http://127.0.0.1:${api.address().port}` };
+    const { code, json } = await run(['fastlane-token', '--minutes', '10', '--config', c], { env });
+    assert.equal(code, 0, JSON.stringify(json));
+    assert.equal(seen[0].url, '/v1beta/auth_tokens');
+    assert.equal(seen[0].key, key);
+    assert.equal(seen[0].body.uses, 1);
+    const sent = on.state.log.at(-1);
+    assert.equal(sent.cmd, 'fastlane_start');
+    assert.equal(sent.args.token, live);
+    assert.ok(!JSON.stringify(on.state.log).includes(key));
+    assert.ok(!JSON.stringify(json).includes(key) && !JSON.stringify(json).includes(live));
+    const piped = await run(['fastlane-token', '--stdin', '--config', c], { stdin: live });
+    assert.equal(piped.code, 0);
+    assert.equal(on.state.log.at(-1).args.token, live);
+  } finally { on.close(); api.close(); }
+});
+
+test('fastlane-token says what is missing', async () => {
+  assert.equal((await run(['fastlane-token', '--config', cfgPath])).json.error, 'config_missing');
+  assert.equal((await run(['fastlane-token', '--stdin', '--config', cfgPath], { stdin: 'auth_tokens/abcdefgh1234' })).json.error, 'fastlane_off');
+  assert.equal((await run(['fastlane-token', '--config', cfgPath], { env: { GEMINI_API_KEY: 'k', MUSE_GEMINI_BASE: 'http://example.com' } })).json.error, 'invalid_args');
 });
 
 test('proxy CONNECT path with credentials', async () => {

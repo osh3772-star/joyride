@@ -50,6 +50,7 @@ class SessionService : Service() {
             private set
         const val ACTION_START = "start"
         const val ACTION_STOP = "stop"
+        const val ACTION_FAST = "fast"
         private const val NOTE_ID = 1
         private const val WARN_ID = 2
         private const val TAG = "MusePhone"
@@ -57,7 +58,16 @@ class SessionService : Service() {
 
     private val main = Handler(Looper.getMainLooper())
     private val exec = Executors.newSingleThreadExecutor { Thread(it, "musephone-cmd") }
+    /** Muse waiting for push-to-talk must not hold up anyone else's commands. */
+    private val voiceExec = Executors.newSingleThreadExecutor { Thread(it, "musephone-voice") }
     private val pending = AtomicInteger()
+    private val queued = AtomicInteger()
+    val judge: Judge by lazy { Judge(this) }
+    @Volatile var fast: FastLane? = null
+        private set
+    /** The user turned the fast lane on; it starts when Muse sends a token. */
+    @Volatile var fastWanted = false
+        private set
     lateinit var commands: Commands
         private set
     @Volatile var endsAt = 0L
@@ -85,6 +95,7 @@ class SessionService : Service() {
         when (intent?.action) {
             ACTION_STOP -> { if (current === this) stop("사용자가 정지") else stopSelf(); return START_NOT_STICKY }
             ACTION_START -> if (current == null) begin() else updateNote()
+            ACTION_FAST -> { if (current == null) begin(); if (current === this) wantFast() }
             else -> if (current == null) stopSelf()
         }
         return START_NOT_STICKY
@@ -99,6 +110,8 @@ class SessionService : Service() {
         commands = Commands(this)
         current = this
         AppState.lastEnd = null
+        LaneLog.clear()
+        judge.warmUp()
         endsAt = System.currentTimeMillis() + Prefs.minutes(this) * 60_000L
         main.postDelayed(expire, endsAt - System.currentTimeMillis())
         main.postDelayed(warn, (endsAt - System.currentTimeMillis() - 60_000).coerceAtLeast(0))
@@ -133,6 +146,81 @@ class SessionService : Service() {
         }
     }
 
+    // ---------- fast lane ----------
+    /** Only from the app's own button, so the microphone type is granted while the app is visible. */
+    private fun wantFast() {
+        try {
+            startForeground(NOTE_ID, note(),
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+        } catch (e: Exception) { // permission missing, or the app is not in front
+            AppState.lastEnd = "마이크를 쓸 수 없습니다: ${e.javaClass.simpleName}"
+            dropMic()
+            return
+        }
+        if (fast != null || fastWanted) return
+        fastWanted = true
+        VoiceInbox.add("[빠른 차선 요청] 사용자가 폰에서 빠른 차선을 켰습니다. phone fastlane-token 을 실행하세요")
+        updateNote()
+        AppState.changed(this)
+        main.postDelayed({ ControlService.instance?.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME) }, 900)
+    }
+
+    /** Command thread. The microphone opens here, never before the user's own tap. */
+    fun startFast(token: String, expiresAt: Long, briefing: String): JSONObject {
+        if (!fastWanted) throw CmdError("fastlane_off", "폰 앱에서 '빠른 차선 켜기'를 먼저 눌러야 합니다")
+        if (fast != null) throw CmdError("fastlane_running", "빠른 차선이 이미 켜져 있습니다")
+        if (token.length !in 8..4096 || expiresAt <= System.currentTimeMillis())
+            throw CmdError("invalid_args", "토큰이 없거나 만료되었습니다")
+        val lane = FastLane(this, token, minOf(expiresAt, endsAt), briefing)
+        fast = lane
+        lane.start()
+        refresh()
+        return JSONObject().put("state", fastState())
+    }
+
+    fun fastState(): String = fast?.state ?: if (fastWanted) "waiting_token" else "off"
+
+    /** The user changed their mind before a token came. */
+    fun cancelFast() {
+        if (fast == null && fastWanted) { fastWanted = false; dropMic() }
+    }
+
+    /** Main thread, from [FastLane.end]. Gives the microphone type back and goes on in the Muse lane. */
+    fun fastEnded(lane: FastLane, reason: String) {
+        if (fast !== lane) return
+        fast = null
+        fastWanted = false
+        if (stopped) return
+        AppState.lastEnd = "빠른 차선: $reason"
+        event("fastlane_ended", JSONObject().put("reason", reason))
+        dropMic()
+    }
+
+    private fun dropMic() {
+        runCatching { startForeground(NOTE_ID, note(), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE) }
+        refresh()
+    }
+
+    fun refresh() { main.post { updateNote(); showCursor(false); AppState.changed(this) } }
+
+    private fun showCursor(busy: Boolean) {
+        ControlService.instance?.cursor?.setState(client != null || fast != null, busy, if (fast != null) "빠른 차선" else "뮤즈")
+    }
+
+    /** Runs [job] on the one command thread. False when the session is over or too much is waiting. */
+    fun submit(job: () -> Unit): Boolean {
+        if (queued.incrementAndGet() > 12) { queued.decrementAndGet(); return false }
+        return try {
+            exec.execute { try { job() } finally { queued.decrementAndGet() } }
+            true
+        } catch (_: Exception) {
+            queued.decrementAndGet()
+            false
+        }
+    }
+
+    fun idle(): Boolean = queued.get() == 0
+
     fun paused(): Boolean = SystemClock.uptimeMillis() < pausedUntil
 
     fun userTouched() {
@@ -150,12 +238,15 @@ class SessionService : Service() {
         main.post {
             if (stopped) return@post
             stopped = true
+            fast?.end(reason)
+            ControlService.instance?.confirm?.dismiss()
             AppState.lastEnd = reason
             if (current === this) current = null
             main.removeCallbacksAndMessages(null)
             val old = servers; servers = emptyList()
             Thread { old.forEach { runCatching { it.stop(500) } } }.start()
             exec.shutdownNow()
+            voiceExec.shutdownNow()
             client = null
             // The USB test switch never outlives a session.
             Prefs.setLoopback(this, false)
@@ -182,6 +273,8 @@ class SessionService : Service() {
         val left = ((endsAt - System.currentTimeMillis()) / 60_000).coerceAtLeast(0)
         val text = when {
             endsAt == 0L -> "준비 중"
+            fast != null -> "빠른 차선: 마이크·화면을 Google로 전송 중 · 남은 ${left}분"
+            fastWanted -> "빠른 차선 준비: 뮤즈의 토큰을 기다리는 중"
             waitingForTailnet && servers.isEmpty() -> "Tailscale 연결 필요 · 남은 ${left}분"
             client != null -> "뮤즈 접속 중 · 남은 ${left}분"
             else -> "대기 중 ${boundAddress ?: ""}:${Prefs.PORT} · 남은 ${left}분"
@@ -235,7 +328,7 @@ class SessionService : Service() {
                     client = conn
                     if (prev != null && prev !== conn) runCatching { prev.close(4002, "replaced") }
                     conn.send(welcome().toString())
-                    ControlService.instance?.cursor?.setState(connected = true, busy = false)
+                    showCursor(false)
                     updateNote(); AppState.changed(this@SessionService)
                 } else {
                     Log.w(TAG, "rejected connection: bad token")
@@ -251,20 +344,28 @@ class SessionService : Service() {
                 conn.send(JSONObject().put("type", "result").put("id", id).put("ok", false).put("error", "busy").toString())
                 return
             }
-            try {
-                exec.execute {
-                    ControlService.instance?.cursor?.setState(connected = true, busy = true)
-                    try {
-                        val r = commands.run(m.optString("cmd"), m.optJSONObject("args") ?: JSONObject())
-                        r.put("type", "result").put("id", id)
-                        if (conn.isOpen) conn.send(r.toString())
-                    } finally { pending.decrementAndGet(); ControlService.instance?.cursor?.setState(connected = client != null, busy = false) }
+            val cmd = m.optString("cmd")
+            val waits = cmd == "wait_voice"
+            val work: () -> Unit = {
+                if (!waits) showCursor(true)
+                try {
+                    val r = commands.run(cmd, m.optJSONObject("args") ?: JSONObject())
+                    r.put("type", "result").put("id", id)
+                    if (conn.isOpen) conn.send(r.toString())
+                } finally {
+                    pending.decrementAndGet()
+                    if (!waits) showCursor(false)
                 }
-            } catch (_: Exception) { pending.decrementAndGet() }
+            }
+            val accepted = if (waits) runCatching { voiceExec.execute { work() } }.isSuccess else submit(work)
+            if (!accepted) {
+                pending.decrementAndGet()
+                conn.send(JSONObject().put("type", "result").put("id", id).put("ok", false).put("error", "busy").toString())
+            }
         }
 
         override fun onClose(conn: WebSocket, code: Int, reason: String?, remote: Boolean) {
-            if (client === conn) { client = null; ControlService.instance?.cursor?.setState(connected = false, busy = false); updateNote(); AppState.changed(this@SessionService) }
+            if (client === conn) { client = null; showCursor(false); updateNote(); AppState.changed(this@SessionService) }
         }
 
         override fun onError(conn: WebSocket?, ex: Exception) {

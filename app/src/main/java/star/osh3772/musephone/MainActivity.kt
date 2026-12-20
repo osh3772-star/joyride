@@ -37,6 +37,9 @@ class MainActivity : Activity() {
     private lateinit var pair: TextView
     private lateinit var voiceText: TextView
     private lateinit var loopback: CheckBox
+    private lateinit var fastButton: Button
+    private lateinit var judgeText: TextView
+    private val idleJudge by lazy { Judge(applicationContext) }
     private var recognizer: SpeechRecognizer? = null
     private val refresher = object : Runnable { override fun run() { render(); main.postDelayed(this, 1000) } }
     private val listener: () -> Unit = { render() }
@@ -66,6 +69,28 @@ class MainActivity : Activity() {
         col.addView(status)
         col.addView(button("접근성 설정 열기") { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) })
         col.addView(button("Tailscale 열기 / 설치") { openTailscale() })
+
+        col.addView(title("빠른 차선 (Gemini Live)"))
+        col.addView(TextView(this).apply { text = "말하면 바로 움직입니다. 켜져 있는 동안 마이크 소리와 화면이 Google로 전송됩니다. 토큰은 뮤즈가 보내 줍니다."; alpha = 0.75f; textSize = 13f })
+        fastButton = button("빠른 차선 켜기") { toggleFast() }
+        col.addView(fastButton)
+
+        col.addView(title("Jev 판단"))
+        judgeText = TextView(this).apply { textSize = 14f }
+        col.addView(judgeText)
+        col.addView(TextView(this).apply { text = "버튼을 누르기 직전에 TypeSafe Jev가 '되돌리기 어려운가', '지시한 일이 맞는가'를 확률로 답하고, 위험하면 확인을 받습니다. 키가 없으면 단어 규칙만 씁니다. 번호와 메일 주소는 가리고 보냅니다."; alpha = 0.7f; textSize = 13f })
+        val jevKey = EditText(this).apply { inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD; hint = "TypeSafe API 키"; textSize = 14f }
+        col.addView(jevKey)
+        col.addView(button("Jev 키 저장") {
+            val k = jevKey.text.toString().trim()
+            if (k.isNotEmpty()) { Prefs.setJevKey(this, k); jevKey.setText(""); checkJudge() }
+        })
+        col.addView(button("Jev 키 삭제") { Prefs.setJevKey(this, null); checkJudge() })
+        col.addView(CheckBox(this).apply {
+            text = "화면 글자도 함께 보내기 (끄면 버튼 이름만 보내 판단이 덜 정확합니다)"
+            isChecked = Prefs.judgeContext(this@MainActivity)
+            setOnCheckedChangeListener { _, on -> Prefs.setJudgeContext(this@MainActivity, on) }
+        })
 
         col.addView(title("뮤즈 페어링"))
         pair = TextView(this).apply { typeface = Typeface.MONOSPACE; textSize = 13f; setTextIsSelectable(false) }
@@ -136,6 +161,31 @@ class MainActivity : Activity() {
         main.postDelayed({ render() }, 300)
     }
 
+    private fun toggleFast() {
+        val s = SessionService.current
+        val lane = s?.fast
+        if (lane != null) { lane.end("앱에서 정지"); return }
+        if (s != null && s.fastWanted) { s.cancelFast(); render(); return }
+        if (ControlService.instance == null) { start(); return } // shows the accessibility dialog
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 3); return
+        }
+        if (!Prefs.fastConsent(this)) {
+            AlertDialog.Builder(this).setTitle("화면과 음성이 Google로 전송됩니다")
+                .setMessage("빠른 차선이 켜져 있는 동안 마이크 소리와 화면이 Gemini Live로 실시간 전송됩니다. 무료 등급 키를 쓰면 Google이 제품 개선에 사용할 수 있습니다.\n\n비밀번호 칸이 포커스된 화면과 차단한 앱의 화면은 보내지 않습니다. 화면을 끄면 바로 멈춥니다.")
+                .setPositiveButton("동의하고 켜기") { _, _ -> Prefs.setFastConsent(this); toggleFast() }
+                .setNegativeButton("취소", null).show()
+            return
+        }
+        startForegroundService(Intent(this, SessionService::class.java).setAction(SessionService.ACTION_FAST))
+        main.postDelayed({ render() }, 300)
+    }
+
+    private fun checkJudge() {
+        (SessionService.current?.judge ?: idleJudge).warmUp()
+        main.postDelayed({ render() }, 1500)
+    }
+
     private fun stopSession() {
         startService(Intent(this, SessionService::class.java).setAction(SessionService.ACTION_STOP))
     }
@@ -182,6 +232,20 @@ class MainActivity : Activity() {
             lines += "뮤즈: " + if (s.client != null) "접속 중 🟢" else "대기"
             startStop.text = "세션 Stop"
         }
+        fastButton.text = when (s?.fastState() ?: "off") {
+            "off" -> "빠른 차선 켜기"
+            "waiting_token" -> "뮤즈의 토큰을 기다리는 중… (눌러서 취소)"
+            "live" -> "빠른 차선 끄기 (듣는 중 🔴)"
+            else -> "빠른 차선 끄기 (연결 중…)"
+        }
+        val j = (s?.judge ?: idleJudge).state
+        judgeText.text = "상태: " + when {
+            Prefs.jevKey(this) == null -> "키 없음 (단어 규칙만)"
+            j == "ready" -> "사용 중 ✅"
+            j == "error:http_401" -> "키가 거부됨 ❌"
+            j.startsWith("error") -> "응답 없음, 단어 규칙으로 동작 중 ($j)"
+            else -> "키 저장됨"
+        }
         lines += "음성 인박스: ${VoiceInbox.size()}건"
         status.text = lines.joinToString("\n")
         val p = pairString()
@@ -224,6 +288,8 @@ class MainActivity : Activity() {
 
     override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(code, perms, results)
-        if (code == 2 && results.firstOrNull() == PackageManager.PERMISSION_GRANTED) listen()
+        if (results.firstOrNull() != PackageManager.PERMISSION_GRANTED) return
+        if (code == 2) listen()
+        if (code == 3) toggleFast()
     }
 }

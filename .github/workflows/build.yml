@@ -2,7 +2,7 @@ name: build
 
 on:
   push:
-    branches: [muse-phone]
+    branches: [muse-phone, fast-lane]
   workflow_dispatch:
 
 permissions:
@@ -62,6 +62,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           v="${{ steps.out.outputs.v }}"
+          # Only the main line becomes "latest"; other branches are pre-releases.
+          kind=--prerelease; [ "$GITHUB_REF_NAME" = muse-phone ] && kind=--latest
           gh release create "musephone-v$v" musephone-$v.apk musephone-$v.apk.sha256 \
             --target "$GITHUB_SHA" --title "뮤즈 폰 조종 $v" \
-            --notes "commit $GITHUB_SHA"$'\n'"sha256 $(cut -d' ' -f1 musephone-$v.apk.sha256)" --latest
+            --notes "commit $GITHUB_SHA"$'\n'"sha256 $(cut -d' ' -f1 musephone-$v.apk.sha256)" $kind

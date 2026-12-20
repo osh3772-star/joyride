@@ -52,7 +52,7 @@ class CursorOverlay(private val ctx: Context) {
         view = null
     }
 
-    fun setState(connected: Boolean, busy: Boolean) = main.post { view?.setState(connected, busy) }
+    fun setState(connected: Boolean, busy: Boolean, name: String) = main.post { view?.setState(connected, busy, name) }
 
     /** Glide to (x, y) screen px and wait until it arrives, so the user sees where Muse acts. */
     fun moveTo(x: Float, y: Float, ms: Long = 220) {
@@ -87,6 +87,7 @@ private class CursorView(ctx: Context) : View(ctx) {
     private var cy = -1f
     private var connected = false
     private var busy = false
+    private var name = "뮤즈"
     private var mover: ValueAnimator? = null
 
     private class Ripple(val x: Float, val y: Float, val start: Long, val long: Boolean)
@@ -103,9 +104,13 @@ private class CursorView(ctx: Context) : View(ctx) {
     private val pill = Paint(Paint.ANTI_ALIAS_FLAG)
     private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; textSize = 12f * d; isFakeBoldText = true }
 
-    init { setLayerType(LAYER_TYPE_HARDWARE, null); fill.setShadowLayer(4 * d, 0f, 1.5f * d, 0x66000000) }
+    init {
+        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS // never part of what the agent reads
+        setLayerType(LAYER_TYPE_HARDWARE, null)
+        fill.setShadowLayer(4 * d, 0f, 1.5f * d, 0x66000000)
+    }
 
-    fun setState(c: Boolean, b: Boolean) { connected = c; busy = b; invalidate() }
+    fun setState(c: Boolean, b: Boolean, n: String) { connected = c; busy = b; name = n; invalidate() }
 
     private fun ensurePlaced() {
         if (cx < 0 && width > 0) { cx = width * 0.78f; cy = height * 0.62f }
@@ -189,7 +194,7 @@ private class CursorView(ctx: Context) : View(ctx) {
         c.drawPath(arrow, stroke)
 
         // Name tag; a pulsing dot while a command runs.
-        val label = if (busy) "뮤즈 조종 중" else if (connected) "뮤즈" else "뮤즈 대기"
+        val label = if (busy) "$name 조종 중" else if (connected) name else "$name 대기"
         val tw = text.measureText(label)
         val left = cx + 18 * s; val top = cy + 22 * s
         val dot = if (busy) 10 * d else 0f

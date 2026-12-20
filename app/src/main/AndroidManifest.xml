@@ -4,7 +4,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
-    <!-- Push-to-talk only. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+    <!-- Push-to-talk and the fast lane. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO"/>
     <!-- Resolve app names for "launch"; sideloaded personal app, not for Play. -->
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"/>
@@ -21,7 +22,7 @@
             </intent-filter>
         </activity>
         <service android:name=".SessionService" android:exported="false"
-            android:foregroundServiceType="specialUse">
+            android:foregroundServiceType="specialUse|microphone">
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="User-started remote control session for the owner's assistant over their private tailnet"/>
         </service>

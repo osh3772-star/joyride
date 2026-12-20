@@ -1,5 +1,5 @@
 <resources>
     <string name="app_name">뮤즈 폰 조종</string>
     <string name="tile_name">뮤즈 조종</string>
-    <string name="access_desc">뮤즈가 사용자가 시작한 세션 동안에만 화면을 읽고 터치·입력합니다. 화면 내용은 사용자의 Tailscale 테일넷 안에서 뮤즈에게만 전달되며, 비밀번호 입력란이 포커스되면 캡처와 입력을 거부합니다. 세션은 앱에서 Start를 눌러야 열리고 자동으로 종료됩니다.</string>
+    <string name="access_desc">뮤즈가 사용자가 시작한 세션 동안에만 화면을 읽고 터치·입력합니다. 화면 내용은 사용자의 Tailscale 테일넷 안에서 뮤즈에게 전달됩니다. 사용자가 빠른 차선을 켜면 Google에, Jev 키를 넣으면 버튼과 화면 글자가 TypeSafe에도 전달됩니다. 비밀번호 입력란이 포커스되면 캡처와 입력을 거부합니다. 세션은 앱에서 Start를 눌러야 열리고 자동으로 종료됩니다.</string>
 </resources>

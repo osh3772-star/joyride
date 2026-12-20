@@ -29,6 +29,12 @@ import java.time.Instant
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
+/**
+ * Who is driving. Muse asks the user itself and repeats with `confirmed`; the fast lane has nobody
+ * in between, so [approve] puts a card on the phone and `confirmed` from its model is ignored.
+ */
+class Caller(val request: () -> String? = { null }, val approve: ((title: String, detail: String) -> Boolean)? = null)
+
 class CmdError(val code: String, msg: String? = null, val data: JSONObject? = null) : Exception(msg ?: code)
 
 /**
@@ -37,13 +43,24 @@ class CmdError(val code: String, msg: String? = null, val data: JSONObject? = nu
  */
 class Commands(private val session: SessionService) {
     private val main = Handler(Looper.getMainLooper())
+    private val judge get() = session.judge
+    private var caller = Caller()
+    /** What the gate decided for the running command; added to its result. */
+    private var verdict: JSONObject? = null
     private var lastShotAt = 0L
     @Volatile var last: JSONObject? = null
         private set
 
-    fun run(cmd: String, args: JSONObject): JSONObject {
+    fun run(cmd: String, args: JSONObject, by: Caller = Caller({ args.optString("request").take(400) })): JSONObject {
+        // wait_voice runs on its own thread next to other commands and never reaches the gate.
+        if (cmd != "wait_voice") {
+            caller = by; verdict = null
+            if (by.approve != null) args.remove("confirmed")
+        }
         val res = try {
-            JSONObject().put("ok", true).put("data", exec(cmd, args))
+            val data = exec(cmd, args)
+            if (cmd != "wait_voice") verdict?.let { data.put("judge", it) }
+            JSONObject().put("ok", true).put("data", data)
         } catch (e: CmdError) {
             JSONObject().put("ok", false).put("error", e.code).put("message", e.message).apply { e.data?.let { put("data", it) } }
         } catch (e: Exception) {
@@ -103,6 +120,14 @@ class Commands(private val session: SessionService) {
         "type" -> type(a)
         "key" -> key(a.optString("key"), a.optBoolean("confirmed"))
         "launch" -> launch(a.optString("target"))
+        "check" -> check(a.optString("condition"))
+        "fastlane_start" -> session.startFast(a.optString("token"), a.optLong("expires_at"), a.optString("briefing"))
+        "fastlane_stop" -> {
+            val lane = session.fast ?: throw CmdError("fastlane_off", "빠른 차선이 켜져 있지 않습니다")
+            lane.end("뮤즈가 정지")
+            JSONObject()
+        }
+        "fastlane_log" -> JSONObject().put("state", session.fastState()).put("lines", LaneLog.all())
         "wait" -> { Thread.sleep(a.optLong("ms", 1000).coerceIn(0, 10_000)); JSONObject() }
         "wait_voice" -> waitVoice(a.optInt("timeout_s", 60).coerceIn(1, 300))
         else -> throw CmdError("invalid_args", "알 수 없는 명령: $cmd")
@@ -113,7 +138,9 @@ class Commands(private val session: SessionService) {
         val ax = ControlService.instance
         val out = JSONObject()
             .put("online", true)
-            .put("lane", "muse")
+            .put("lane", if (session.fast != null) "fast" else "muse")
+            .put("fastlane", session.fastState())
+            .put("judge", judge.state)
             .put("app_version", BuildConfigShim.versionName(session))
             .put("session_ends_at", Instant.ofEpochMilli(session.endsAt).toString())
             .put("remaining_s", ((session.endsAt - System.currentTimeMillis()) / 1000).coerceAtLeast(0))
@@ -135,22 +162,50 @@ class Commands(private val session: SessionService) {
     private fun screenshot(): JSONObject {
         val ax = ax()
         guard(ax, passwordSensitive = true)
+        val bmp = grab(ax) { ax.cursor.hidden { capture(ax) ?: run { Thread.sleep(400); capture(ax) } } }
+        val w = bmp.width; val h = bmp.height
+        return JSONObject().put("mime", "image/jpeg").put("width", w).put("height", h)
+            .put("base64", Base64.encodeToString(jpeg(bmp, 70), Base64.NO_WRAP))
+    }
+
+    private fun grab(ax: ControlService, shoot: () -> Bitmap?): Bitmap {
         val wait = 350 - (SystemClock.uptimeMillis() - lastShotAt)
         if (wait > 0) Thread.sleep(wait)
-        var bmp = ax.cursor.hidden { capture(ax) ?: run { Thread.sleep(400); capture(ax) } } ?: throw CmdError("screenshot_failed", "스크린샷 실패")
+        val bmp = shoot() ?: throw CmdError("screenshot_failed", "스크린샷 실패")
         lastShotAt = SystemClock.uptimeMillis()
         // Re-check after capture: a password field may have taken focus meanwhile.
         if (passwordFocused(ax)) { bmp.recycle(); throw CmdError("password_field_focused", "비밀번호 입력란이 포커스되어 있어 거부합니다") }
-        if (bmp.width > 720) {
-            val scaled = Bitmap.createScaledBitmap(bmp, 720, (bmp.height * 720L / bmp.width).toInt(), true)
-            bmp.recycle(); bmp = scaled
-        }
-        val out = ByteArrayOutputStream()
-        bmp.compress(Bitmap.CompressFormat.JPEG, 70, out)
-        val w = bmp.width; val h = bmp.height
+        if (bmp.width <= 720) return bmp
+        val scaled = Bitmap.createScaledBitmap(bmp, 720, (bmp.height * 720L / bmp.width).toInt(), true)
         bmp.recycle()
-        return JSONObject().put("mime", "image/jpeg").put("width", w).put("height", h)
-            .put("base64", Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP))
+        return scaled
+    }
+
+    private fun jpeg(bmp: Bitmap, quality: Int): ByteArray {
+        val out = ByteArrayOutputStream()
+        bmp.compress(Bitmap.CompressFormat.JPEG, quality, out)
+        bmp.recycle()
+        return out.toByteArray()
+    }
+
+    private var lastFrame = 0
+    private var lastFrameAt = 0L
+
+    /** One video frame for the fast lane, or null when there is nothing new or nothing allowed to show. */
+    fun frame(): ByteArray? {
+        val ax = ControlService.instance ?: return null
+        if (locked(ax) || blocked(foreground(ax)) || passwordFocused(ax)) return null
+        val bmp = try { grab(ax) { capture(ax) } } catch (_: CmdError) { return null }
+        // A still screen is sent again only now and then; it would just fill the model's context.
+        val tiny = Bitmap.createScaledBitmap(bmp, 36, 78, true)
+        val px = IntArray(36 * 78)
+        tiny.getPixels(px, 0, 36, 0, 0, 36, 78)
+        if (tiny !== bmp) tiny.recycle()
+        val sum = px.contentHashCode()
+        val now = SystemClock.uptimeMillis()
+        if (sum == lastFrame && now - lastFrameAt < 10_000) { bmp.recycle(); return null }
+        lastFrame = sum; lastFrameAt = now
+        return jpeg(bmp, 60)
     }
 
     private fun capture(ax: ControlService): Bitmap? {
@@ -251,11 +306,91 @@ class Commands(private val session: SessionService) {
         return best
     }
 
-    private fun requireConfirmation(label: String, confirmed: Boolean) {
-        val word = Safety.riskyWord(label) ?: return
-        if (!confirmed) throw CmdError("confirmation_required",
-            "되돌리기 어려운 동작으로 보입니다('$word'). 사용자 확인 후 --confirmed 로 다시 실행하세요",
-            JSONObject().put("word", word).put("label", label.take(80)))
+    /** Visible labels of the active window, without passwords, typed text, numbers or addresses. */
+    private fun screenText(root: AccessibilityNodeInfo, maxItems: Int, maxChars: Int): String {
+        val parts = LinkedHashSet<String>()
+        val stack = ArrayDeque<AccessibilityNodeInfo>(); stack.add(root)
+        var visited = 0; var chars = 0
+        while (stack.isNotEmpty() && visited < 3000 && parts.size < maxItems && chars < maxChars) {
+            val n = stack.removeLast(); visited++
+            if (!n.isVisibleToUser) continue
+            for (i in n.childCount - 1 downTo 0) n.getChild(i)?.let(stack::addLast)
+            if (n.isPassword || n.isEditable || Safety.sensitiveInputType(n.inputType)) continue
+            val t = (n.text ?: n.contentDescription)?.toString()?.trim().orEmpty()
+            if (t.isNotEmpty() && parts.add(JudgePolicy.redact(t.take(120)))) chars += t.length.coerceAtMost(120)
+        }
+        return parts.joinToString(" | ")
+    }
+
+    /** System UI that is not the shade, quick settings or volume panel (Joyride's check). */
+    private fun systemDialog(root: AccessibilityNodeInfo): Boolean =
+        root.packageName?.toString() == "com.android.systemui" && Safety.systemPanels.none {
+            root.findAccessibilityNodeInfosByViewId("com.android.systemui:id/$it").isNotEmpty()
+        }
+
+    private fun appName(ax: ControlService, pkg: String?): String = try {
+        val pm = ax.packageManager
+        pm.getApplicationLabel(pm.getApplicationInfo(pkg.orEmpty(), 0)).toString()
+    } catch (_: Exception) { pkg.orEmpty() }
+
+    /**
+     * The one gate before a step that presses something, for both lanes: word rule plus Jev.
+     * Returns when the step may run; throws when it needs, or was refused, the user's yes.
+     */
+    private fun gate(ax: ControlService, root: AccessibilityNodeInfo?, action: String, target: String, ruleWord: String?, confirmed: Boolean) {
+        if (confirmed) return
+        val app = appName(ax, root?.packageName?.toString())
+        val facts = JSONObject().put("app", app).put("action", action).put("target", JudgePolicy.redact(target.take(160)))
+        if (judge.enabled()) {
+            caller.request()?.takeIf { it.isNotBlank() }?.let { facts.put("user_request", JudgePolicy.redact(it)) }
+            if (root != null && Prefs.judgeContext(session)) facts.put("screen", screenText(root, 40, 1200))
+        }
+        val s = judge.risk(facts)
+        // System dialogs (share the screen, allow USB debugging) are the user's to answer.
+        val word = ruleWord ?: if (root != null && systemDialog(root)) "시스템 창" else null
+        val why = JudgePolicy.reason(word, s, judge.threshold("irreversible"), judge.threshold("requested"))
+        val info = JSONObject().put("by", if (s != null) "jev" else "rules")
+        if (s != null) { info.put("irreversible", s.irreversible); s.requested?.let { info.put("requested", it) } }
+        why?.let { info.put("reason", it) }
+        word?.let { info.put("word", it) }
+        verdict = info
+        if (why == null) return
+        val requested = s?.requested
+        val offTask = requested != null && requested < judge.threshold("requested")
+        val text = if (why == "off_task") "지시하신 일과 다른 동작으로 보입니다" else
+            "되돌리기 어려운 동작으로 보입니다" + if (offTask) ". 지시하신 일과도 달라 보입니다" else ""
+        val ask = caller.approve ?: throw CmdError("confirmation_required",
+            "$text. 사용자 확인 후 --confirmed 로 다시 실행하세요", JSONObject().put("label", target.take(80)).put("judge", info))
+        if (!ask("$app · ${target.take(60)}", text)) throw CmdError("user_declined", "사용자가 허락하지 않았습니다. 다시 시도하지 마세요")
+        guard(ax) // the phone may have been locked or moved to a blocked app while the card was up
+    }
+
+    private fun describe(node: AccessibilityNodeInfo): String = labelOf(node).ifBlank {
+        "(이름 없는 버튼" + node.viewIdResourceName?.substringAfter(":id/")?.let { ", id=$it" }.orEmpty() + ")"
+    }
+
+    /** Whether some element under the point still carries the label the caller chose it by. */
+    private fun shows(root: AccessibilityNodeInfo, x: Int, y: Int, key: String): Boolean {
+        val stack = ArrayDeque<AccessibilityNodeInfo>(); stack.add(root)
+        val r = Rect(); var visited = 0
+        while (stack.isNotEmpty() && visited < 3000) {
+            val n = stack.removeLast(); visited++
+            if (!n.isVisibleToUser) continue
+            n.getBoundsInScreen(r)
+            if (r.contains(x, y) && listOf(n.text, n.contentDescription).any { it != null && Safety.labelKey(it.toString()).contains(key) }) return true
+            // Children may stick out of their parent, so the parent's bounds do not rule them out.
+            for (i in 0 until n.childCount) n.getChild(i)?.let(stack::addLast)
+        }
+        return false
+    }
+
+    /** Asks Jev whether something is true of the current screen; cheaper than another look. */
+    private fun check(condition: String): JSONObject {
+        val ax = ax(); guard(ax, passwordSensitive = true)
+        if (condition.isBlank() || condition.length > 300) throw CmdError("invalid_args", "확인할 내용은 1–300자")
+        val root = activeRoot(ax) ?: throw CmdError("no_window", "활성 창을 찾지 못했습니다")
+        val p = judge.check(appName(ax, root.packageName?.toString()), screenText(root, 150, 5000), condition)
+        return JSONObject().put("answer", JudgePolicy.answer(p, judge.threshold("check"))).put("probability", p)
     }
 
     // ---------- gestures ----------
@@ -295,7 +430,20 @@ class Commands(private val session: SessionService) {
         if (a.has("text")) return tapText(ax, root, a.getString("text"), confirmed, s)
         val (px, py) = point(a, "x", "y", s)
         // Focusing a text field is never the irreversible step; its submit key is gated instead.
-        clickableAt(root, px.toInt(), py.toInt())?.takeIf { !it.isEditable }?.let { requireConfirmation(labelOf(it), confirmed) }
+        val node = clickableAt(root, px.toInt(), py.toInt())
+        val before = node?.let(::describe)
+        val expect = Safety.labelKey(a.optString("expect"))
+        if (expect.isNotEmpty() && !shows(root, px.toInt(), py.toInt(), expect.take(40)))
+            throw CmdError("screen_changed", "그 자리의 내용이 바뀌었습니다. 화면을 다시 확인하세요")
+        if (node?.isEditable != true) {
+            // Web pages and games expose no node; then the caller's own words are all there is to judge.
+            val target = before ?: a.optString("what")
+            if (target.isNotBlank()) gate(ax, root, "tap", target, Safety.riskyWord(if (node != null) labelOf(node) else target), confirmed)
+            // The card may have been up for a while; never press something other than what was approved.
+            if (verdict?.has("reason") == true && before != null &&
+                activeRoot(ax)?.let { clickableAt(it, px.toInt(), py.toInt()) }?.let(::describe) != before)
+                throw CmdError("screen_changed", "확인하는 동안 화면이 바뀌어 누르지 않았습니다")
+        }
         ax.cursor.moveTo(px, py); ax.cursor.ripple(px, py)
         if (!gesture(Path().apply { moveTo(px, py) }, 50)) throw CmdError("gesture_failed", "탭이 취소되었습니다")
         return JSONObject().put("x", a.getInt("x")).put("y", a.getInt("y")).put("method", "gesture")
@@ -325,7 +473,10 @@ class Commands(private val session: SessionService) {
         val own = listOfNotNull(found.text, found.contentDescription, target?.text, target?.contentDescription)
             .joinToString(" ")
         val inner = target?.takeIf { it.childCount <= 3 }?.let(::labelOf).orEmpty()
-        requireConfirmation(listOf(own, inner).joinToString(" "), confirmed)
+        val label = listOf(own, inner).joinToString(" ").trim()
+        if ((target ?: found).isEditable.not()) gate(ax, root, "tap", label, Safety.riskyWord(label), confirmed)
+        if (verdict?.has("reason") == true && !found.refresh())
+            throw CmdError("screen_changed", "확인하는 동안 화면이 바뀌어 누르지 않았습니다")
         val r = Rect(); (target ?: found).getBoundsInScreen(r)
         val bounds = JSONArray().put(Coords.toNorm(r.left, s.width())).put(Coords.toNorm(r.top, s.height()))
             .put(Coords.toNorm(r.right, s.width())).put(Coords.toNorm(r.bottom, s.height()))
@@ -367,6 +518,10 @@ class Commands(private val session: SessionService) {
         if (text.isEmpty() || text.length > 8192) throw CmdError("invalid_args", "텍스트는 1–8192자")
         val node = focusedField(ax)?.takeIf { it.isEditable }
             ?: throw CmdError("no_focused_field", "포커스된 입력란이 없습니다. 먼저 입력란을 탭하세요")
+        // Some apps ask for codes and card numbers in plain text fields; go by the field's own name.
+        Safety.secretField("${node.hintText ?: ""} ${node.contentDescription ?: ""} ${node.viewIdResourceName?.substringAfter(":id/") ?: ""}")?.let {
+            throw CmdError("sensitive_field", "'$it' 입력란입니다. 사용자가 직접 입력해야 합니다")
+        }
         val existing = if (node.isShowingHintText) "" else node.text?.toString().orEmpty()
         val wanted = if (a.optBoolean("replace")) text else existing + text
         var method = "set_text"
@@ -423,7 +578,13 @@ class Commands(private val session: SessionService) {
         when (name) {
             "enter" -> {
                 val action = (info?.imeOptions ?: 0) and EditorInfo.IME_MASK_ACTION
-                if (action == EditorInfo.IME_ACTION_SEND) requireConfirmation("send 전송", confirmed)
+                val sends = action == EditorInfo.IME_ACTION_SEND
+                if (action != EditorInfo.IME_ACTION_SEARCH && action != EditorInfo.IME_ACTION_NEXT) {
+                    val field = focusedField(ax)
+                    val hint = field?.hintText?.toString()?.ifBlank { null } ?: "입력란"
+                    gate(ax, activeRoot(ax), if (sends) "press enter on the keyboard (send)" else "press enter on the keyboard",
+                        hint, if (sends) "전송" else null, confirmed)
+                }
                 ax.markOwnAction(0)
                 if (conn != null) {
                     if (action in EditorInfo.IME_ACTION_GO..EditorInfo.IME_ACTION_PREVIOUS &&

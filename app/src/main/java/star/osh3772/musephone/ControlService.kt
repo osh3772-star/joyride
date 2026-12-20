@@ -16,9 +16,10 @@ class ControlService : AccessibilityService() {
             private set
     }
 
-    /** Clicks reported before this uptime are our own actions, not the user's. */
     val cursor by lazy { CursorOverlay(this) }
+    val confirm by lazy { ConfirmOverlay(this) }
 
+    /** Clicks reported before this uptime are our own actions, not the user's. */
     @Volatile var ownActionUntil = 0L
 
     fun markOwnAction(durationMs: Long) {
